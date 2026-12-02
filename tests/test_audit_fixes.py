@@ -256,6 +256,84 @@ class BatchIndexingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Bad Files: <code>1</code>', final_text)
 
 
+class IndexQueueTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        index.INDEX_QUEUE.clear()
+        index._QUEUE_ACTIVE = False
+        index._ACTIVE_MSG_KEY = None
+
+    async def asyncTearDown(self):
+        index.INDEX_QUEUE.clear()
+        index._QUEUE_ACTIVE = False
+        index._ACTIVE_MSG_KEY = None
+
+    async def test_queued_jobs_auto_start_in_fifo_order_and_support_removal(self):
+        from pyrogram import enums
+
+        started = asyncio.Event()
+        release_first = asyncio.Event()
+        order = []
+
+        async def _fake_run(lst_msg_id, chat, msg, bot, skip, collection):
+            order.append((chat, lst_msg_id, skip, collection))
+            if chat == 'chan1':
+                started.set()
+                await release_first.wait()
+
+        msg1 = SimpleNamespace(id=1, chat=SimpleNamespace(id=99), edit=AsyncMock())
+        msg2 = SimpleNamespace(id=2, chat=SimpleNamespace(id=99), edit=AsyncMock())
+        msg3 = SimpleNamespace(id=3, chat=SimpleNamespace(id=99), edit=AsyncMock())
+        q1 = SimpleNamespace(data='index#start#chan1#100#0#primary', from_user=SimpleNamespace(id=1), answer=AsyncMock(), message=msg1)
+        q2 = SimpleNamespace(data='index#start#chan2#200#5#cloud', from_user=SimpleNamespace(id=1), answer=AsyncMock(), message=msg2)
+        q3 = SimpleNamespace(data='index#start#chan3#300#0#archive', from_user=SimpleNamespace(id=1), answer=AsyncMock(), message=msg3)
+
+        bot = SimpleNamespace(
+            get_chat=AsyncMock(return_value=SimpleNamespace(type=enums.ChatType.CHANNEL, title='Next Chan')),
+            send_message=AsyncMock(),
+        )
+
+        with patch.object(index, 'ADMINS', [1]), \
+             patch.object(index, 'index_files_to_db', side_effect=_fake_run):
+            t1 = asyncio.create_task(index.index_files(bot, q1))
+            await started.wait()
+
+            # While chan1 is indexing, auto_index accepts another channel link and notes queue position.
+            pm = SimpleNamespace(
+                text='https://t.me/chan2/200',
+                forward_from_chat=None,
+                reply=AsyncMock(),
+            )
+            await index.auto_index(bot, pm)
+            self.assertIn('Queue (#1)', pm.reply.await_args.args[0])
+
+            # Enqueue chan2 and chan3 while chan1 is running.
+            await index.index_files(bot, q2)
+            await index.index_files(bot, q3)
+            self.assertIn('Added to Indexing Queue (#1)', msg2.edit.await_args.args[0])
+            self.assertIn('Added to Indexing Queue (#2)', msg3.edit.await_args.args[0])
+            self.assertEqual(len(index.INDEX_QUEUE), 2)
+
+            # Remove chan2 from queue before chan1 finishes; non-admin cannot remove it.
+            job2_id = index.INDEX_QUEUE[0]['id']
+            bad_qdel = SimpleNamespace(data=f'index#qdel#{job2_id}', from_user=SimpleNamespace(id=2), answer=AsyncMock(), message=msg2)
+            await index.index_files(bot, bad_qdel)
+            self.assertTrue(bad_qdel.answer.await_args.kwargs['show_alert'])
+            self.assertEqual(len(index.INDEX_QUEUE), 2)
+
+            ok_qdel = SimpleNamespace(data=f'index#qdel#{job2_id}', from_user=SimpleNamespace(id=1), answer=AsyncMock(), message=msg2)
+            await index.index_files(bot, ok_qdel)
+            self.assertIn('Removed from Indexing Queue', msg2.edit.await_args.args[0])
+            self.assertEqual(len(index.INDEX_QUEUE), 1)
+
+            # Finish chan1 -> chan3 starts automatically.
+            release_first.set()
+            await t1
+
+        self.assertEqual(order, [('chan1', 100, 0, 'primary'), ('chan3', 300, 0, 'archive')])
+        self.assertFalse(index.is_indexing_active())
+        self.assertEqual(len(index.INDEX_QUEUE), 0)
+
+
 class AutoDeleteTimerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         from plugins.filter import ACTIVE_DELETE_TASKS

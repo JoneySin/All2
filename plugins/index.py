@@ -3,6 +3,7 @@ import time
 import asyncio
 import logging
 import gc
+from collections import deque
 from pyrogram import Client, ContinuePropagation, filters, enums
 from pyrogram.errors import FloodWait
 from input_waiter import wait_for_user_message
@@ -14,6 +15,20 @@ from Script import script
 
 logger = logging.getLogger(__name__)
 lock = asyncio.Lock()
+INDEX_QUEUE = deque()
+_QUEUE_ACTIVE = False
+_QUEUE_SEQ = 0
+_ACTIVE_MSG_KEY = None
+
+
+def is_indexing_active():
+    return _QUEUE_ACTIVE or lock.locked()
+
+
+def _msg_key(msg):
+    chat_id = getattr(getattr(msg, "chat", None), "id", None)
+    msg_id = getattr(msg, "id", None)
+    return (chat_id, msg_id) if (chat_id is not None and msg_id is not None) else None
 
 # ─────────────────────────────────────────────
 # 🧩 SHARED UI BUILDERS
@@ -65,24 +80,28 @@ def index_status_text(collection_type, time_taken, current, saved, duplicate,
 
 @Client.on_callback_query(filters.regex(r'^index#'))
 async def index_files(bot, query):
+    global _QUEUE_ACTIVE, _QUEUE_SEQ, _ACTIVE_MSG_KEY
     if not query.from_user or query.from_user.id not in ADMINS:
         return await query.answer('❌ Admin access required.', show_alert=True)
     data_parts = query.data.split('#')
-    if len(data_parts) < 2 or data_parts[1] not in ('yes', 'ask_skip', 'start', 'cancel'):
+    if len(data_parts) < 2 or data_parts[1] not in ('yes', 'ask_skip', 'start', 'cancel', 'qdel'):
         return await query.answer('❌ Invalid indexing request.', show_alert=True)
     ident = data_parts[1]
-    expected = {'yes': 5, 'ask_skip': 4, 'start': 6}
+    expected = {'yes': 5, 'ask_skip': 4, 'start': 6, 'qdel': 3}
     if ident in expected:
         try:
             if len(data_parts) != expected[ident] or not data_parts[2]:
                 raise ValueError
-            last = int(data_parts[3])
-            if last <= 0:
-                raise ValueError
-            if ident in ('yes', 'start') and not 0 <= int(data_parts[4]) <= last:
-                raise ValueError
-            if ident == 'start' and data_parts[5] not in ('primary', 'cloud', 'archive'):
-                raise ValueError
+            if ident == 'qdel':
+                int(data_parts[2])
+            else:
+                last = int(data_parts[3])
+                if last <= 0:
+                    raise ValueError
+                if ident in ('yes', 'start') and not 0 <= int(data_parts[4]) <= last:
+                    raise ValueError
+                if ident == 'start' and data_parts[5] not in ('primary', 'cloud', 'archive'):
+                    raise ValueError
         except ValueError:
             return await query.answer('❌ Invalid indexing request.', show_alert=True)
     await query.answer()
@@ -117,21 +136,108 @@ async def index_files(bot, query):
     
     elif ident == 'start':
         chat = data_parts[2]
-        lst_msg_id = data_parts[3]
-        skip = data_parts[4]
+        lst_msg_id = int(data_parts[3])
+        skip = int(data_parts[4])
         collection = data_parts[5]
-        
         msg = query.message
-        await msg.edit(f"Starting Indexing to <b>{collection.upper()}</b> collection...")
-        
-        try: chat = int(chat)
-        except: pass
-        
-        await index_files_to_db(int(lst_msg_id), chat, msg, bot, int(skip), collection)
+
+        try:
+            chat = int(chat)
+        except Exception:
+            pass
+
+        mkey = _msg_key(msg)
+        if mkey is not None and (
+            mkey == _ACTIVE_MSG_KEY
+            or any(_msg_key(j["msg"]) == mkey for j in INDEX_QUEUE)
+        ):
+            return
+
+        if is_indexing_active():
+            _QUEUE_SEQ += 1
+            job_id = _QUEUE_SEQ
+            INDEX_QUEUE.append({
+                "id": job_id,
+                "lst_msg_id": lst_msg_id,
+                "chat": chat,
+                "msg": msg,
+                "bot": bot,
+                "skip": skip,
+                "collection": collection,
+            })
+            pos = len(INDEX_QUEUE)
+            q_btn = ui_keyboard([[ui_button('❌ Remove from Queue', callback_data=f'index#qdel#{job_id}')]])
+            try:
+                await msg.edit(
+                    f"⏳ <b>Added to Indexing Queue (#{pos})</b>\n\n"
+                    f"📚 Collection: <code>{collection.upper()}</code>\n"
+                    f"📨 Target Messages: <code>{lst_msg_id}</code> (Skip: <code>{skip}</code>)\n\n"
+                    "It will start automatically once the current index finishes.",
+                    reply_markup=q_btn,
+                )
+            except Exception:
+                logger.debug("Could not edit queued index message", exc_info=True)
+            return
+
+        _QUEUE_ACTIVE = True
+        try:
+            _ACTIVE_MSG_KEY = mkey
+            await msg.edit(f"Starting Indexing to <b>{collection.upper()}</b> collection...")
+            await index_files_to_db(lst_msg_id, chat, msg, bot, skip, collection)
+
+            while True:
+                if not INDEX_QUEUE:
+                    break
+                next_job = INDEX_QUEUE.popleft()
+                n_msg = next_job["msg"]
+                n_col = next_job["collection"]
+                _ACTIVE_MSG_KEY = _msg_key(n_msg)
+                try:
+                    await n_msg.edit(
+                        f"▶️ <b>Queue turn reached!</b>\n"
+                        f"Starting Indexing to <b>{n_col.upper()}</b> collection..."
+                    )
+                except Exception:
+                    chat_obj = getattr(n_msg, "chat", None)
+                    chat_target = getattr(chat_obj, "id", None)
+                    if chat_target is not None:
+                        try:
+                            n_msg = await next_job["bot"].send_message(
+                                chat_target,
+                                f"▶️ <b>Queue turn reached!</b>\n"
+                                f"Starting Indexing to <b>{n_col.upper()}</b> collection...",
+                            )
+                        except Exception:
+                            logger.debug("Could not notify queued index start", exc_info=True)
+                await index_files_to_db(
+                    next_job["lst_msg_id"],
+                    next_job["chat"],
+                    n_msg,
+                    next_job["bot"],
+                    next_job["skip"],
+                    n_col,
+                )
+        finally:
+            _ACTIVE_MSG_KEY = None
+            _QUEUE_ACTIVE = False
     
     elif ident == 'cancel':
         temp.CANCEL = True
-        await query.message.edit("Trying to cancel Indexing...")
+        extra = f"\n\n⏳ Queued jobs remaining: <code>{len(INDEX_QUEUE)}</code>" if INDEX_QUEUE else ""
+        await query.message.edit("Trying to cancel Indexing..." + extra)
+
+    elif ident == 'qdel':
+        job_id = int(data_parts[2])
+        removed = False
+        for item in list(INDEX_QUEUE):
+            if item["id"] == job_id:
+                INDEX_QUEUE.remove(item)
+                removed = True
+                break
+        if removed:
+            await query.message.edit("🗑 <b>Removed from Indexing Queue.</b>")
+        else:
+            await query.message.edit("ℹ️ This job is already running or finished.")
 
 
 @Client.on_message(filters.private & filters.user(ADMINS) & (filters.forwarded | filters.text))
@@ -141,9 +247,6 @@ async def auto_index(bot, message):
             # This admin PM is not an indexing request. Returning alone would
             # consume it, so hand it to the search/command handlers instead.
             raise ContinuePropagation
-    
-    if lock.locked():
-        return await message.reply('⏳ Wait until previous indexing process completes.')
     
     if message.forward_from_chat and message.forward_from_chat.type == enums.ChatType.CHANNEL:
         last_msg_id = message.forward_from_message_id
@@ -180,10 +283,17 @@ async def auto_index(bot, message):
             ui_button('❌ CANCEL', callback_data='close_data')
         ]
     ]
+    queue_note = ""
+    if is_indexing_active():
+        q_pos = len(INDEX_QUEUE) + 1
+        queue_note = (
+            f"\n\n⏳ <i>Another index is running — selecting a collection will add this "
+            f"to Queue (#{q_pos}) and auto-start next.</i>"
+        )
     await message.reply(
         f'🗂️ <b>Ready to Index:</b>\n\n'
         f'📢 Channel: <b>{chat.title}</b>\n'
-        f'📨 Total Messages: <code>{last_msg_id}</code>\n\n'
+        f'📨 Total Messages: <code>{last_msg_id}</code>{queue_note}\n\n'
         f'Choose an option:',
         reply_markup=ui_keyboard(buttons)
     )
@@ -226,6 +336,7 @@ async def index_files_to_db(lst_msg_id, chat, msg, bot, skip, collection_type="p
         errors += e
 
     async with lock:
+        temp.CANCEL = False
         try:
             async for message in bot.iter_messages(chat, lst_msg_id, skip):
                 time_taken = get_readable_time(time.time() - start_time)
