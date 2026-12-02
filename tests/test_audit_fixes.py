@@ -179,6 +179,83 @@ class IndexIteratorTests(unittest.IsolatedAsyncioTestCase):
             _ = [m async for m in Bot.iter_messages(fake, 'channel', 5)]
 
 
+class BatchIndexingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_save_files_batch_handles_new_inbatch_dup_existing_dup_and_bad_id(self):
+        from database import ia_filterdb
+        client = AsyncMongoMockClient()
+        col = client.test.Primary
+
+        def _fake_unpack(fid):
+            return None if fid == 'bad' else f'u_{fid}'
+
+        m_existing = SimpleNamespace(file_id='f1', file_name='Movie.One.mp4', file_size=5000000, mime_type='video/mp4', width=1280, height=720, duration=60, caption='')
+        m_new1 = SimpleNamespace(file_id='f2', file_name='Movie.Two.mkv', file_size=6000000, mime_type='video/x-matroska', width=1920, height=1080, duration=90, caption='')
+        m_inbatch_dup = SimpleNamespace(file_id='f2', file_name='Movie.Two.mkv', file_size=6000000, mime_type='video/x-matroska', width=1920, height=1080, duration=90, caption='')
+        m_bad = SimpleNamespace(file_id='bad', file_name='Broken.mp4', file_size=6000000, mime_type='video/mp4', caption='')
+
+        await col.insert_one({'_id': 'u_f1', 'file_name': 'Movie One mp4'})
+
+        with patch.dict(ia_filterdb.COLLECTIONS, {'primary': col}, clear=False), \
+             patch.object(ia_filterdb, 'unpack_new_file_id', side_effect=_fake_unpack), \
+             patch.object(ia_filterdb, 'media_true_type', return_value='video'), \
+             patch.object(ia_filterdb, 'should_probe_media', return_value=True):
+            saved, dup, errs = await ia_filterdb.save_files_batch(
+                [m_existing, m_new1, m_inbatch_dup, m_bad], collection_type='primary'
+            )
+
+        self.assertEqual((saved, dup, errs), (1, 2, 1))
+        doc = await col.find_one({'_id': 'u_f2'})
+        self.assertIsNotNone(doc)
+        self.assertEqual(doc['file_name'], 'Movie Two mkv')
+        self.assertEqual(doc['meta']['v'], 1)
+        self.assertEqual(doc['meta']['w'], 1920)
+        self.assertEqual(doc['meta']['h'], 1080)
+
+    async def test_index_files_to_db_batches_and_counts_accurately(self):
+        from pyrogram import enums
+
+        class VideoMsg:
+            def __init__(self, idx, fid, size=5000000):
+                self.empty = False
+                self.media = enums.MessageMediaType.VIDEO
+                self.caption = None
+                self.video = SimpleNamespace(file_id=fid, file_name=f'Clip.{idx}.mp4', file_size=size)
+
+        msgs = [
+            SimpleNamespace(empty=True, media=None),
+            SimpleNamespace(empty=False, media=None),
+            VideoMsg(1, 'small', size=1000),
+            VideoMsg(2, 'ok1'),
+            VideoMsg(3, 'ok2'),
+        ]
+
+        async def _iter(_chat, _limit, _skip):
+            for m in msgs:
+                yield m
+
+        bot = SimpleNamespace(
+            get_chat=AsyncMock(return_value=SimpleNamespace(title='Chan', id=-1001)),
+            iter_messages=_iter,
+            send_message=AsyncMock(),
+        )
+        msg = SimpleNamespace(edit=AsyncMock(), edit_text=AsyncMock(), reply=AsyncMock())
+
+        with patch.object(index, 'save_files_batch', AsyncMock(return_value=(1, 1, 0))) as batch_save, \
+             patch.object(index, 'LOG_CHANNEL', 0):
+            temp.CANCEL = False
+            await index.index_files_to_db(5, -1001, msg, bot, 0, 'primary')
+
+        batch_save.assert_awaited_once()
+        sent_media = batch_save.await_args.args[0]
+        self.assertEqual([m.file_id for m in sent_media], ['ok1', 'ok2'])
+        final_text = msg.edit.await_args.args[0]
+        self.assertIn('Saved Files: <code>1</code>', final_text)
+        self.assertIn('Duplicates: <code>1</code>', final_text)
+        self.assertIn('Deleted: <code>1</code>', final_text)
+        self.assertIn('No Media: <code>1</code>', final_text)
+        self.assertIn('Bad Files: <code>1</code>', final_text)
+
+
 class AutoDeleteTimerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         from plugins.filter import ACTIVE_DELETE_TASKS

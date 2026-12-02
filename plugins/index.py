@@ -7,8 +7,7 @@ from pyrogram import Client, ContinuePropagation, filters, enums
 from pyrogram.errors import FloodWait
 from input_waiter import wait_for_user_message
 from info import ADMINS, LOG_CHANNEL
-from database.ia_filterdb import save_file, file_already_indexed
-from media_probe import probe_telegram_file, should_probe_media
+from database.ia_filterdb import save_files_batch
 from keyboards import ui_button, ui_keyboard
 from utils import temp, get_readable_time
 from Script import script
@@ -212,6 +211,20 @@ async def index_files_to_db(lst_msg_id, chat, msg, bot, skip, collection_type="p
         chat_title = "Unknown Channel"
         chat_id_str = str(chat)
 
+    INDEX_BATCH_SIZE = 200
+    pending_media = []
+
+    async def _flush_batch():
+        nonlocal total_files, duplicate, errors
+        if not pending_media:
+            return
+        batch = pending_media[:]
+        pending_media.clear()
+        s, d, e = await save_files_batch(batch, collection_type=collection_type)
+        total_files += s
+        duplicate += d
+        errors += e
+
     async with lock:
         try:
             async for message in bot.iter_messages(chat, lst_msg_id, skip):
@@ -219,6 +232,7 @@ async def index_files_to_db(lst_msg_id, chat, msg, bot, skip, collection_type="p
                 
                 if temp.CANCEL:
                     temp.CANCEL = False
+                    await _flush_batch()
                     await msg.edit(
                         "<b>✅ Successfully Cancelled!</b>\n"
                         + index_status_text(collection_type, time_taken, current, total_files,
@@ -239,6 +253,7 @@ async def index_files_to_db(lst_msg_id, chat, msg, bot, skip, collection_type="p
                 
                 # टेलीग्राम फ्लड प्रिवेंटर — हर 50 मैसेज + न्यूनतम 4 सेकंड का टाइम इंटरवल गैप
                 if current % 50 == 0 and (time.time() - last_update_time > 4):
+                    await _flush_batch()
                     last_update_time = time.time()
                     btn = [[
                         ui_button('CANCEL', callback_data=f'index#cancel#{chat}#{lst_msg_id}#{skip}')
@@ -254,9 +269,6 @@ async def index_files_to_db(lst_msg_id, chat, msg, bot, skip, collection_type="p
                         await asyncio.sleep(e.value)
                     except Exception:
                         pass
-                    
-                    # कोएब रैम कैशे क्लीनअप सिंक
-                    gc.collect()
                 
                 if message.empty:
                     deleted += 1
@@ -285,43 +297,21 @@ async def index_files_to_db(lst_msg_id, chat, msg, bot, skip, collection_type="p
                 except:
                     pass
 
-                # ♻️ Duplicate hai to probe (2-6 MB download) bilkul mat karo
-                if await file_already_indexed(media, collection_type):
-                    duplicate += 1
-                    continue
-
-                # 🔍 Asli w/h/duration file BYTES se probe — nayi files me wahi
-                # 1280×720-default gadbad na aaye jo purani files me aayi thi
-                # (uploader ke Telegram attributes par bharosa nahi).
-                # Best-effort: fail ho to attributes use hote hain. Probe kabhi
-                # indexing nahi rokta — FloodWait bhi yahin dabta hai (warna ek
-                # flood par poora index cancel ho jaata, jo outer handler karta hai).
-                probed = {}
-                try:
-                    if should_probe_media(media, getattr(media, 'file_name', '') or ''):
-                        probed = await probe_telegram_file(
-                            bot, media.file_id,
-                            file_size=file_size or 0,
-                            file_name=str(getattr(media, 'file_name', '') or ''),
-                        )
-                except Exception as e:
-                    logger.debug(f"[INDEX] probe skipped: {str(e)[:80]}")
-                    probed = {}
-
-                sts = await save_file(media, collection_type=collection_type,
-                                      probed=probed or None)
-                
-                if sts == 'suc':
-                    total_files += 1
-                elif sts == 'dup':
-                    duplicate += 1
-                elif sts == 'err':
-                    errors += 1
+                # ⚡ Fast batch indexing: skip blocking 2-6 MB per-file probe downloads;
+                # save_files_batch marks video-ish docs with meta.v=1 for lazy backfill.
+                pending_media.append(media)
+                if len(pending_media) >= INDEX_BATCH_SIZE:
+                    await _flush_batch()
                     
         except Exception as e:
+            try:
+                await _flush_batch()
+            except Exception:
+                pass
             logger.error(f"Indexing Crash Intercepted: {e}")
             await msg.reply(f'❌ Index canceled due to Error - {e}')
         else:
+            await _flush_batch()
             time_taken = get_readable_time(time.time() - start_time)
             await msg.edit(
                 "<b>✅ Successfully Indexed!</b>\n"

@@ -9,8 +9,8 @@ import weakref
 from difflib import SequenceMatcher
 from struct import pack
 from bson.objectid import ObjectId
-from pymongo import AsyncMongoClient
-from pymongo.errors import DuplicateKeyError
+from pymongo import AsyncMongoClient, InsertOne
+from pymongo.errors import DuplicateKeyError, BulkWriteError
 from pyrogram.file_id import FileId
 from pyrogram.errors import FloodWait
 from info import DATABASE_URL, DATABASE_NAME, USE_CAPTION_FILTER, DELETE_CHANNEL
@@ -429,55 +429,62 @@ async def file_already_indexed(media, collection_type="primary"):
     except Exception:
         return False  # shak ho to normal flow (save_file khud dup pakad leta hai)
 
+def _prepare_file_fields(media, probed=None):
+    """Build normalized metadata fields for save_file() and save_files_batch()."""
+    file_id = unpack_new_file_id(media.file_id)
+    if not file_id:
+        return None, None, None
+
+    f_name = re.sub(r"@\w+|(_|\-|\.|\+)", " ", str(media.file_name or "")).strip()
+    caption = re.sub(r"@\w+|(_|\-|\.|\+)", " ", str(media.caption or "")).strip()
+    file_type = media_true_type(media)
+
+    probed_dur = 0
+    if probed:
+        try:
+            probed_dur = int(probed.get("duration") or 0)
+        except (TypeError, ValueError):
+            probed_dur = 0
+    duration = probed_dur if probed_dur > 0 else int(getattr(media, "duration", 0) or 0)
+    meta = build_media_meta(media, probed)
+
+    if should_probe_media(media, getattr(media, "file_name", "") or "") \
+            and not (probed and probed.get("w") and probed.get("h")):
+        meta["v"] = 1
+
+    fields = {
+        "file_ref": media.file_id,
+        "file_name": f_name,
+        "file_size": getattr(media, "file_size", None) or 0,
+        "file_type": file_type,
+        "duration": duration,
+        "meta": meta,
+    }
+    return file_id, fields, (caption if (USE_CAPTION_FILTER and caption) else "")
+
+
 async def save_file(media, collection_type="primary", probed=None):
     try:
-        file_id = unpack_new_file_id(media.file_id)
-        if not file_id: return "err"
+        file_id, fields, caption = _prepare_file_fields(media, probed=probed)
+        if not file_id:
+            return "err"
 
-        f_name  = re.sub(r"@\w+|(_|\-|\.|\+)", " ", str(media.file_name or "")).strip()
-        caption = re.sub(r"@\w+|(_|\-|\.|\+)", " ", str(media.caption  or "")).strip()
-        # ✅ asli type (document me chhupi video/audio bhi "video"/"audio") —
-        # warna wahi gadbad dobara hoti jo purani files me hui hai
-        file_type = media_true_type(media)
         col = COLLECTIONS.get(collection_type, primary)
 
         existing_doc = await col.find_one({"_id": file_id}, {"_id": 1})
         if existing_doc:
             return "dup"
 
-        # ✅ NEW: video/audio ki duration (seconds) bhi save karte hain — sirf web UI
-        # me dikhane ke liye (Telegram bot ke messages me jaan-boojhkar nahi bhejte).
-        # Kurigram me Video/Animation/Audio par .duration hota hai, Document par nahi,
-        # isliye getattr se safe rakha hai (documents ke liye 0 → UI me chip hide).
-        # 🔍 probed (actual-bytes) duration mile to wahi — uploader ka attribute
-        # aksar default/guess hota hai (1280×720 wala bug duration par bhi lagu tha).
-        probed_dur = 0
-        if probed:
-            try:
-                probed_dur = int(probed.get("duration") or 0)
-            except (TypeError, ValueError):
-                probed_dur = 0
-        duration = probed_dur if probed_dur > 0 else int(getattr(media, "duration", 0) or 0)
-        meta = build_media_meta(media, probed)
-
-        # ⚠️ Video-ish file par probe fail/khali raha → w/h Telegram attributes se aaye
-        # hain (jo jhoothe, jaise default 1280×720, ho sakte hain). Aise doc par v=2
-        # likh dete to /migrate_meta use kabhi dobara nahi uthata aur galat resolution
-        # hamesha ke liye rah jaata. Isliye v=1 (pending) — migration retry karega.
-        # (web/search_api.py ka lazy backfill bhi yahi karta hai.)
-        if should_probe_media(media, getattr(media, "file_name", "") or "") \
-                and not (probed and probed.get("w") and probed.get("h")):
-            meta["v"] = 1
-
+        meta = fields["meta"]
         # ✅ meta ko dotted keys ($set: {"meta.w": ...}) se likhna zaroori hai —
         # agar poora "meta" sub-document ek $set me bhejte, to future me kisi
         # naye meta field ke backfill ka data isi write se mit jaata.
         update_set = {
-            "file_ref":  media.file_id,
-            "file_name": f_name,
-            "file_size": getattr(media, "file_size", None) or 0,
-            "file_type": file_type,
-            "duration":  duration,
+            "file_ref":  fields["file_ref"],
+            "file_name": fields["file_name"],
+            "file_size": fields["file_size"],
+            "file_type": fields["file_type"],
+            "duration":  fields["duration"],
             "meta.v":    meta["v"],
             "meta.w":    meta["w"],
             "meta.h":    meta["h"],
@@ -487,7 +494,7 @@ async def save_file(media, collection_type="primary", probed=None):
         update_payload = {"$set": update_set, "$setOnInsert": {"added_on": time.time()}}
         unset_payload = {}
 
-        if USE_CAPTION_FILTER and caption: update_set["caption"] = caption
+        if caption: update_set["caption"] = caption
         else: unset_payload["caption"] = ""
 
         if unset_payload: update_payload["$unset"] = unset_payload
@@ -497,6 +504,73 @@ async def save_file(media, collection_type="primary", probed=None):
     except Exception as e:
         logger.error(f"save_file error: {e}")
         return "err"
+
+
+async def save_files_batch(medias, collection_type="primary"):
+    """Insert a batch of media objects using 1 duplicate lookup + 1 bulk_write.
+
+    Returns (saved, duplicate, errors).
+    """
+    if not medias:
+        return 0, 0, 0
+    col = COLLECTIONS.get(collection_type, primary)
+    saved = 0
+    duplicate = 0
+    errors = 0
+    candidates = {}
+    now = time.time()
+
+    for media in medias:
+        try:
+            file_id, fields, caption = _prepare_file_fields(media)
+            if not file_id:
+                errors += 1
+                continue
+            if file_id in candidates:
+                duplicate += 1
+                continue
+            doc = {"_id": file_id, **fields, "added_on": now}
+            if caption:
+                doc["caption"] = caption
+            candidates[file_id] = doc
+        except Exception as e:
+            logger.error(f"save_files_batch prep error: {e}")
+            errors += 1
+
+    if not candidates:
+        return saved, duplicate, errors
+
+    try:
+        existing_ids = {
+            doc["_id"]
+            async for doc in col.find({"_id": {"$in": list(candidates.keys())}}, {"_id": 1})
+        }
+    except Exception as e:
+        logger.error(f"save_files_batch lookup error: {e}")
+        return saved, duplicate, errors + len(candidates)
+
+    duplicate += len(existing_ids)
+    ops = [InsertOne(doc) for fid, doc in candidates.items() if fid not in existing_ids]
+    if not ops:
+        return saved, duplicate, errors
+
+    try:
+        res = await col.bulk_write(ops, ordered=False)
+        ins = getattr(res, "inserted_count", None)
+        saved += len(ops) if ins is None else int(ins)
+    except BulkWriteError as bwe:
+        details = bwe.details or {}
+        saved += int(details.get("nInserted") or 0)
+        for werr in details.get("writeErrors") or []:
+            if werr.get("code") == 11000:
+                duplicate += 1
+            else:
+                errors += 1
+    except Exception as e:
+        logger.error(f"save_files_batch bulk_write error: {e}")
+        errors += len(ops)
+
+    return saved, duplicate, errors
 
 # ─────────────────────────────────────────────────────────
 # 🔍 REGEX BUILDER WITH SHORT-QUERY SHIELD
