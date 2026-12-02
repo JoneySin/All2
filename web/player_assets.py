@@ -161,13 +161,21 @@ function closeInlinePlayer(){
     }
     if(inlinePlayerPreviousFocus&&inlinePlayerPreviousFocus.isConnected)inlinePlayerPreviousFocus.focus();
 }
-function inlinePlayerDownloadLink(download){
+function inlinePlayerStreamUrl(download){
+    if(!download)return '';
+    var u=new URL(download,window.location.origin);
+    u.pathname=u.pathname.replace(/\/download\/(\d+)$/,'/watch/$1');
+    u.searchParams.delete('inline');
+    return u.href;
+}
+function inlinePlayerDownloadLink(download,streamUrl){
     var link=document.getElementById('inlinePlayerDownload'),copy=document.getElementById('inlinePlayerCopy');
     if(link){
         if(download){link.href=download;link.hidden=false;}else{link.hidden=true;link.removeAttribute('href');}
     }
     if(copy){
-        if(download){copy.dataset.url=new URL(download,window.location.origin).href;copy.hidden=false;copy.textContent='🔗 Copy link';}
+        var target=streamUrl||inlinePlayerStreamUrl(download);
+        if(target){copy.dataset.url=target;copy.hidden=false;copy.textContent='🔗 Copy link';}
         else{copy.hidden=true;delete copy.dataset.url;}
     }
 }

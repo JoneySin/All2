@@ -226,6 +226,7 @@ class SwitchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("episodes-row", PLAYER_UI)
         self.assertIn("Episodes & qualities", PLAYER_UI)
         self.assertIn("inlinePlayerCopyLink", PLAYER_UI)
+        self.assertIn("inlinePlayerStreamUrl", PLAYER_UI)
         self.assertIn("inline-player-btn-row", PLAYER_UI)
         self.assertIn("inline-player-chip-top", PLAYER_UI)
         video = PLAYER_UI.index('<video id="inlinePlayerVideo"')
