@@ -30,6 +30,30 @@ def _msg_key(msg):
     msg_id = getattr(msg, "id", None)
     return (chat_id, msg_id) if (chat_id is not None and msg_id is not None) else None
 
+
+async def _safe_edit(msg, bot, text, reply_markup=None):
+    """Edit status message safely; handle FloodWait and fallback to send_message if deleted."""
+    kwargs = {"reply_markup": reply_markup} if reply_markup is not None else {}
+    for attempt in range(2):
+        try:
+            await msg.edit(text, **kwargs)
+            return msg
+        except FloodWait as e:
+            if attempt == 0:
+                await asyncio.sleep(e.value)
+                continue
+        except Exception as e:
+            if "MESSAGE_NOT_MODIFIED" in str(e).upper():
+                return msg
+            break
+    chat_target = getattr(getattr(msg, "chat", None), "id", None)
+    if chat_target is not None and bot is not None:
+        try:
+            return await bot.send_message(chat_target, text, **kwargs)
+        except Exception:
+            logger.debug("Could not send fallback index status message", exc_info=True)
+    return msg
+
 # ─────────────────────────────────────────────
 # 🧩 SHARED UI BUILDERS
 # ✅ DRY: collection-picker का button-set + edit-text यहाँ दो बार हुबहू लिखा था
@@ -182,8 +206,11 @@ async def index_files(bot, query):
         _QUEUE_ACTIVE = True
         try:
             _ACTIVE_MSG_KEY = mkey
-            await msg.edit(f"Starting Indexing to <b>{collection.upper()}</b> collection...")
-            await index_files_to_db(lst_msg_id, chat, msg, bot, skip, collection)
+            msg = await _safe_edit(msg, bot, f"Starting Indexing to <b>{collection.upper()}</b> collection...")
+            try:
+                await index_files_to_db(lst_msg_id, chat, msg, bot, skip, collection)
+            except Exception:
+                logger.exception("Active indexing job raised unexpectedly")
 
             while True:
                 if not INDEX_QUEUE:
@@ -192,39 +219,33 @@ async def index_files(bot, query):
                 n_msg = next_job["msg"]
                 n_col = next_job["collection"]
                 _ACTIVE_MSG_KEY = _msg_key(n_msg)
-                try:
-                    await n_msg.edit(
-                        f"▶️ <b>Queue turn reached!</b>\n"
-                        f"Starting Indexing to <b>{n_col.upper()}</b> collection..."
-                    )
-                except Exception:
-                    chat_obj = getattr(n_msg, "chat", None)
-                    chat_target = getattr(chat_obj, "id", None)
-                    if chat_target is not None:
-                        try:
-                            n_msg = await next_job["bot"].send_message(
-                                chat_target,
-                                f"▶️ <b>Queue turn reached!</b>\n"
-                                f"Starting Indexing to <b>{n_col.upper()}</b> collection...",
-                            )
-                        except Exception:
-                            logger.debug("Could not notify queued index start", exc_info=True)
-                await index_files_to_db(
-                    next_job["lst_msg_id"],
-                    next_job["chat"],
+                n_msg = await _safe_edit(
                     n_msg,
                     next_job["bot"],
-                    next_job["skip"],
-                    n_col,
+                    f"▶️ <b>Queue turn reached!</b>\n"
+                    f"Starting Indexing to <b>{n_col.upper()}</b> collection...",
                 )
+                try:
+                    await index_files_to_db(
+                        next_job["lst_msg_id"],
+                        next_job["chat"],
+                        n_msg,
+                        next_job["bot"],
+                        next_job["skip"],
+                        n_col,
+                    )
+                except Exception:
+                    logger.exception("Queued indexing job raised unexpectedly")
         finally:
             _ACTIVE_MSG_KEY = None
             _QUEUE_ACTIVE = False
     
     elif ident == 'cancel':
+        if not is_indexing_active():
+            return await _safe_edit(query.message, bot, "ℹ️ No active indexing process.")
         temp.CANCEL = True
         extra = f"\n\n⏳ Queued jobs remaining: <code>{len(INDEX_QUEUE)}</code>" if INDEX_QUEUE else ""
-        await query.message.edit("Trying to cancel Indexing..." + extra)
+        await _safe_edit(query.message, bot, "Trying to cancel Indexing..." + extra)
 
     elif ident == 'qdel':
         job_id = int(data_parts[2])
@@ -235,9 +256,9 @@ async def index_files(bot, query):
                 removed = True
                 break
         if removed:
-            await query.message.edit("🗑 <b>Removed from Indexing Queue.</b>")
+            await _safe_edit(query.message, bot, "🗑 <b>Removed from Indexing Queue.</b>")
         else:
-            await query.message.edit("ℹ️ This job is already running or finished.")
+            await _safe_edit(query.message, bot, "ℹ️ This job is already running or finished.")
 
 
 @Client.on_message(filters.private & filters.user(ADMINS) & (filters.forwarded | filters.text))
@@ -254,7 +275,7 @@ async def auto_index(bot, message):
     
     elif message.text and message.text.startswith("https://t.me"):
         try:
-            msg_link = message.text.split("/")
+            msg_link = message.text.strip().split("?")[0].rstrip("/").split("/")
             last_msg_id = int(msg_link[-1])
             chat_id = msg_link[-2]
             if chat_id.isnumeric():
@@ -344,10 +365,11 @@ async def index_files_to_db(lst_msg_id, chat, msg, bot, skip, collection_type="p
                 if temp.CANCEL:
                     temp.CANCEL = False
                     await _flush_batch()
-                    await msg.edit(
+                    msg = await _safe_edit(
+                        msg, bot,
                         "<b>✅ Successfully Cancelled!</b>\n"
                         + index_status_text(collection_type, time_taken, current, total_files,
-                                            duplicate, deleted, no_media, unsupported, errors, badfiles)
+                                            duplicate, deleted, no_media, unsupported, errors, badfiles),
                     )
                     
                     # ✅ FIX: कैंसिल होने पर भी LOG_CHANNEL में पूरी रिपोर्ट पुश करें
@@ -420,14 +442,18 @@ async def index_files_to_db(lst_msg_id, chat, msg, bot, skip, collection_type="p
             except Exception:
                 pass
             logger.error(f"Indexing Crash Intercepted: {e}")
-            await msg.reply(f'❌ Index canceled due to Error - {e}')
+            try:
+                await msg.reply(f'❌ Index canceled due to Error - {e}')
+            except Exception:
+                await _safe_edit(msg, bot, f'❌ Index canceled due to Error - {e}')
         else:
             await _flush_batch()
             time_taken = get_readable_time(time.time() - start_time)
-            await msg.edit(
+            msg = await _safe_edit(
+                msg, bot,
                 "<b>✅ Successfully Indexed!</b>\n"
                 + index_status_text(collection_type, time_taken, current, total_files,
-                                    duplicate, deleted, no_media, unsupported, errors, badfiles)
+                                    duplicate, deleted, no_media, unsupported, errors, badfiles),
             )
             
             # 📢 ✅ FIX: इंडेक्सिंग सफलतापूर्वक ख़त्म होते ही LOG_CHANNEL में सुपर रिपोर्ट भेजें

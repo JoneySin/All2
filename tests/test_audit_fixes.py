@@ -333,6 +333,46 @@ class IndexQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(index.is_indexing_active())
         self.assertEqual(len(index.INDEX_QUEUE), 0)
 
+    async def test_failed_first_job_still_runs_queued_next_job_and_parses_query_link(self):
+        from pyrogram import enums
+
+        started = asyncio.Event()
+        release_first = asyncio.Event()
+        ran = []
+
+        async def _fake_run(lst_msg_id, chat, msg, bot, skip, collection):
+            ran.append(chat)
+            if chat == 'chan1':
+                started.set()
+                await release_first.wait()
+                raise RuntimeError('boom')
+
+        msg1 = SimpleNamespace(id=10, chat=SimpleNamespace(id=99), edit=AsyncMock())
+        msg2 = SimpleNamespace(id=11, chat=SimpleNamespace(id=99), edit=AsyncMock(side_effect=RuntimeError('deleted')))
+        q1 = SimpleNamespace(data='index#start#chan1#50#0#primary', from_user=SimpleNamespace(id=1), answer=AsyncMock(), message=msg1)
+        q2 = SimpleNamespace(data='index#start#chan2#60#0#cloud', from_user=SimpleNamespace(id=1), answer=AsyncMock(), message=msg2)
+        bot = SimpleNamespace(
+            get_chat=AsyncMock(return_value=SimpleNamespace(type=enums.ChatType.CHANNEL, title='C2')),
+            send_message=AsyncMock(return_value=SimpleNamespace(id=12, chat=SimpleNamespace(id=99), edit=AsyncMock())),
+        )
+
+        with patch.object(index, 'ADMINS', [1]), \
+             patch.object(index, 'index_files_to_db', side_effect=_fake_run), \
+             self.assertLogs('plugins.index', level='ERROR'):
+            t1 = asyncio.create_task(index.index_files(bot, q1))
+            await started.wait()
+
+            pm = SimpleNamespace(text='https://t.me/chan2/60?single', forward_from_chat=None, reply=AsyncMock())
+            await index.auto_index(bot, pm)
+            self.assertIn('Queue (#1)', pm.reply.await_args.args[0])
+
+            await index.index_files(bot, q2)
+            release_first.set()
+            await t1
+
+        self.assertEqual(ran, ['chan1', 'chan2'])
+        self.assertFalse(index.is_indexing_active())
+
 
 class AutoDeleteTimerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
