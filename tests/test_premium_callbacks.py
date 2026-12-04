@@ -9,10 +9,12 @@ for key, value in {
     'API_ID': '1', 'API_HASH': 'test', 'BOT_TOKEN': '1:test', 'ADMINS': '1',
     'LOG_CHANNEL': '-1001', 'BIN_CHANNEL': '-1002',
     'DATABASE_URL': 'mongodb://localhost:27017', 'URL': 'https://example.com',
+    'UPI_ID': 'test@upi', 'UPI_NAME': 'Test Merchant', 'RECEIPT_SEND_USERNAME': '@admin',
 }.items():
     os.environ.setdefault(key, value)
 
-from hydrogram.errors import ListenerTimeout, MessageNotModified
+from pyrogram.errors import MessageNotModified
+from input_waiter import InputTimeout
 from mongomock_motor import AsyncMongoMockClient
 from database.users_chats_db import Database
 from plugins import premium
@@ -41,13 +43,28 @@ class PremiumCallbackTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self.mongo.close()
 
+    async def test_buy_is_rejected_when_payment_config_is_missing(self):
+        q = query(); q.from_user.id = 55
+        bot = SimpleNamespace()
+        with patch.object(premium, 'UPI_ID', ''), \
+                patch.object(premium, 'UPI_NAME', ''), \
+                patch.object(premium, 'RECEIPT_SEND_USERNAME', ''), \
+                patch.object(premium, 'wait_for_user_message', AsyncMock()) as waiter:
+            await premium.buy_callback(bot, q)
+        q.answer.assert_awaited_once()
+        self.assertIn('not configured', q.answer.await_args.args[0])
+        self.assertTrue(q.answer.await_args.kwargs['show_alert'])
+        waiter.assert_not_awaited()
+        self.assertNotIn(55, premium.ACTIVE_PURCHASES)
+
     async def test_buy_already_displayed_prompt_and_timeout(self):
         q = query(); q.from_user.id = 55
         q.message.edit.side_effect = MessageNotModified()
-        bot = SimpleNamespace(listen=AsyncMock(side_effect=ListenerTimeout()))
-        await premium.buy_callback(bot, q)
+        bot = SimpleNamespace()
+        with patch.object(premium, 'wait_for_user_message', AsyncMock(side_effect=InputTimeout())) as waiter:
+            await premium.buy_callback(bot, q)
         q.answer.assert_awaited_once_with()
-        bot.listen.assert_awaited_once_with(chat_id=-1005, user_id=55, timeout=60)
+        waiter.assert_awaited_once_with(bot, chat_id=-1005, user_id=55, timeout=60)
         self.assertIn('Timeout', q.message.reply.await_args.args[0])
         self.assertNotIn(55, premium.ACTIVE_PURCHASES)
 
@@ -56,15 +73,16 @@ class PremiumCallbackTests(unittest.IsolatedAsyncioTestCase):
         first.message.edit.return_value = first.message
         second = query(); second.from_user.id = 55
         entered, release = asyncio.Event(), asyncio.Event()
-        async def listen(**_kwargs):
-            entered.set(); await release.wait(); raise ListenerTimeout()
-        bot = SimpleNamespace(listen=AsyncMock(side_effect=listen))
-        task = asyncio.create_task(premium.buy_callback(bot, first))
-        await entered.wait()
-        await premium.buy_callback(bot, second)
-        self.assertIn('already active', second.answer.await_args.args[0])
-        release.set(); await task
-        bot.listen.assert_awaited_once()
+        async def wait(*_args, **_kwargs):
+            entered.set(); await release.wait(); raise InputTimeout()
+        bot = SimpleNamespace()
+        with patch.object(premium, 'wait_for_user_message', AsyncMock(side_effect=wait)) as waiter:
+            task = asyncio.create_task(premium.buy_callback(bot, first))
+            await entered.wait()
+            await premium.buy_callback(bot, second)
+            self.assertIn('already active', second.answer.await_args.args[0])
+            release.set(); await task
+        waiter.assert_awaited_once()
         self.assertNotIn(55, premium.ACTIVE_PURCHASES)
 
     async def test_duplicate_approval_is_durable_and_decision_not_reapplied(self):

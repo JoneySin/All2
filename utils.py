@@ -1,9 +1,11 @@
 import logging
+import random
 import re
 import time
 from zoneinfo import ZoneInfo
 from datetime import datetime
-from hydrogram import enums
+from pyrogram import enums
+from pyrogram.errors import FloodWait
 
 from info import ADMINS, IS_PREMIUM, TIME_ZONE
 # ✅ DRY: premium plan का reset-state dict database layer से ही आता है (एक ही जगह
@@ -25,10 +27,49 @@ class temp(object):
     START_TIME = 0
     BANNED_USERS, BANNED_CHATS = [], []
     ME, BOT, U_NAME, B_NAME = None, None, None, None
+    # Web thumbnails/streaming depend on the Kurigram client. Keep this flag
+    # False until Telegram auth has actually completed.
+    BOT_READY = False
     CANCEL = False
-    ADMIN_TOKENS, ADMIN_SESSIONS, FILES, PM_FILES = {}, {}, {}, {}
+    SEND_ALL_ENABLED = True
+    FILES, PM_FILES = {}, {}
     USER_SESSIONS = {}   # web dashboard login sessions  (web/login_routes.py)
     REG_PENDING = {}     # web registration OTP flow      (web/login_routes.py)
+
+# ─────────────────────────────────────────────
+# 💬 TELEGRAM MESSAGE REACTIONS (optional, config-driven)
+# ─────────────────────────────────────────────
+_reaction_warnings = set()
+
+async def react_to_message(message, reactions, big=False):
+    """React with one random configured emoji; never break the caller.
+
+    Telegram may reject a reaction (invalid emoji, old message, FloodWait, or
+    missing permission), so a failed reaction is intentionally non-fatal.
+    """
+    if not reactions or message is None:
+        return False
+    choices = reactions.split() if isinstance(reactions, str) else list(reactions)
+    choices = [str(item) for item in choices if str(item).strip()]
+    react = getattr(message, "react", None)
+    if not choices or not callable(react):
+        return False
+    try:
+        await react(random.choice(choices), big=big)
+        return True
+    except FloodWait as e:
+        logger.warning("Reaction skipped: FloodWait %ss", getattr(e, "value", "?"))
+    except Exception as e:
+        # Surface a misconfigured/unsupported emoji once, but do not spam the
+        # log for every search in a chat where reactions are not permitted.
+        signature = f"{type(e).__name__}: {e}"
+        if signature not in _reaction_warnings:
+            _reaction_warnings.add(signature)
+            logger.warning("Reaction skipped (%s): %s", type(e).__name__, e)
+        else:
+            logger.debug("Reaction skipped: %s", e)
+    return False
+
 
 # ─────────────────────────────────────────────
 # 🛡️ RATE LIMITER UTILITY (Aggressive RAM Flush Sync)

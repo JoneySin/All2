@@ -5,6 +5,16 @@ from Script import script
 
 logger = logging.getLogger(__name__)
 
+# Compulsory environment variables — single source of truth, all eight required.
+REQUIRED_ENV = ("API_ID", "API_HASH", "BOT_TOKEN", "ADMINS", "LOG_CHANNEL", "BIN_CHANNEL", "DATABASE_URL", "URL")
+_missing_env = [name for name in REQUIRED_ENV if not (environ.get(name) or "").strip()]
+if _missing_env:
+    logger.error("❌ Missing required environment variable(s): %s", ", ".join(_missing_env))
+    exit(1)
+
+# Needed for the self-service premium purchase flow, not for bot startup.
+PAYMENT_ENV = ("UPI_ID", "UPI_NAME", "RECEIPT_SEND_USERNAME")
+
 # ─────────────────────────────────────────────
 # 🧠 HELPERS & BOOLEAN PARSERS (RAM Safe)
 # ─────────────────────────────────────────────
@@ -24,24 +34,47 @@ def is_valid_ip(ip):
     )
     return re.match(ip_pattern, ip) is not None
 
-def get_channels(env_var):
-    val = environ.get(env_var, "").replace(",", " ").strip()
-    if not val: return []
-    # ✅ टेलीग्राम आईडी के ऋणात्मक चिह्नों (-100) को सुरक्षित पार्स करने के लिए न्यूमेरिक चेक
-    return [int(x) for x in val.split() if x.replace("-", "").isnumeric()]
+def parse_reactions(raw=None, default="👍 ❤️ 🔥 😍 🤝"):
+    """Parse REACTIONS from either space- or comma-separated values.
+
+    Empty values intentionally disable reactions. Duplicates are removed so
+    one accidentally repeated emoji does not skew the random choice.
+    """
+    source = environ.get("REACTIONS", default) if raw is None else raw
+    tokens = str(source or "").replace(",", " ").split()
+    return list(dict.fromkeys(token for token in tokens if token))
 
 # ─────────────────────────────────────────────
 # 🤖 BOT CREDENTIALS
 # ─────────────────────────────────────────────
-API_ID = int(environ.get("API_ID", "0"))
-API_HASH = environ.get("API_HASH", "")
-BOT_TOKEN = environ.get("BOT_TOKEN", "")
+API_ID = int((environ.get("API_ID") or "0").strip())
+API_HASH = (environ.get("API_HASH") or "").strip()
+BOT_TOKEN = (environ.get("BOT_TOKEN") or "").strip()
 
 if not API_ID or not API_HASH or not BOT_TOKEN:
     logger.error("❌ API_ID / API_HASH / BOT_TOKEN missing")
     exit(1)
 
-BOT_ID = int(BOT_TOKEN.split(":")[0])
+# A bot token is exactly "<numeric bot id>:<secret>". Pasting a Koyeb secret
+# with a trailing newline/space is a common mistake and would otherwise surface
+# as a misleading Telegram authorization timeout.
+if ":" not in BOT_TOKEN or not BOT_TOKEN.split(":", 1)[0].isdigit():
+    logger.error("❌ BOT_TOKEN format invalid (expected 123456789:AA...)")
+    exit(1)
+
+# Optional Telegram transport settings. Keep these empty unless needed:
+#   PROXY          socks5://user:pass@host:port (or an MTProxy link)
+#   SESSION_STRING a previously exported Kurigram/Pyrogram session string
+#   SESSION_DIR    writable directory for Auto_Filter_Bot.session (use a volume)
+PROXY = (environ.get("PROXY") or "").strip()
+SESSION_STRING = (environ.get("SESSION_STRING") or "").strip()
+SESSION_DIR = (environ.get("SESSION_DIR") or "").strip()
+
+# Telegram occasionally answers bot authorization with a temporary 500/timeout.
+# Retry a few times instead of restarting the whole Koyeb instance immediately.
+AUTH_RETRY_ATTEMPTS = int(environ.get("AUTH_RETRY_ATTEMPTS", "5"))
+AUTH_RETRY_DELAY = int(environ.get("AUTH_RETRY_DELAY", "30"))
+
 PORT = int(environ.get("PORT", 8080)) # कोएब (Koyeb) के डायनेमिक बाइंडिंग के लिए 8080 यूनिवर्सल बेस्ट पोर्ट है
 
 # ─────────────────────────────────────────────
@@ -104,15 +137,12 @@ MAX_WEB_RESULTS = int(environ.get("MAX_WEB_RESULTS", 21))
 # ─────────────────────────────────────────────
 # ⏳ TIMERS ENGINE (सेंट्रलाइज्ड कस्टमाइजेबल टाइमर्स)
 # ─────────────────────────────────────────────
-DELETE_TIME = int(environ.get("DELETE_TIME", 300)) 
 PM_FILE_DELETE_TIME = int(environ.get("PM_FILE_DELETE_TIME", 600)) 
 PREMIUM_REMINDER_BUSY_GAP = int(environ.get("PREMIUM_REMINDER_BUSY_GAP", 60)) 
-THUMB_DELETE_TIME = int(environ.get("THUMB_DELETE_TIME", 5))
 
 # ─────────────────────────────────────────────
 # ⚡ SPEED, BUFFER & ANTI-SPAM THRU LMT
 # ─────────────────────────────────────────────
-SEARCH_LIMIT_PER_SEC = int(environ.get("SEARCH_LIMIT_PER_SEC", 2))
 MAX_THUMB_CACHE = int(environ.get("MAX_THUMB_CACHE", 500))
 
 # ─────────────────────────────────────────────
@@ -124,6 +154,10 @@ PROTECT_CONTENT = is_enabled("PROTECT_CONTENT", False)
 SPELL_CHECK = is_enabled("SPELL_CHECK", True)
 IS_STREAM = is_enabled("IS_STREAM", True)
 IS_PREMIUM = is_enabled("IS_PREMIUM", True)
+# A full library scan is useful after bulk changes, but running it on every
+# restart can keep a small worker/DB busy for minutes and make normal replies
+# feel slow. Keep it opt-in; the admin dashboard can still trigger it manually.
+STARTUP_GROUP_SCAN = is_enabled("STARTUP_GROUP_SCAN", False)
 
 # ─────────────────────────────────────────────
 # 📝 TEXT FILE CAPTION TEMPLATE
@@ -149,7 +183,8 @@ elif is_valid_ip(URL):
     URL = f"https://{URL}/"
     logger.warning("⚠️ IP-based URL detected. Telegram WebApp requires a valid HTTPS domain.")
 else:
-    if not URL.startswith("https://") and "." in URL:
+    # No http(s) scheme reached this branch, so only a dotted host is valid.
+    if "." in URL:
         URL = "https://" + URL.rstrip("/") + "/"
         logger.info(f"✅ Auto-Formatted incomplete URL string to valid domain structure: {URL}")
     else:
@@ -159,7 +194,8 @@ else:
 # ─────────────────────────────────────────────
 # 💎 PREMIUM PAYMENT CONFIGURATIONS
 # ─────────────────────────────────────────────
-REACTIONS = environ.get("REACTIONS", "👍 ❤️ 🔥 😍 🤝").split()
+# Space- or comma-separated Telegram reaction emojis; empty disables them.
+REACTIONS = parse_reactions()
 
 PRE_DAY_AMOUNT = int(environ.get("PRE_DAY_AMOUNT", 10))
 UPI_ID = environ.get("UPI_ID", "").strip()
@@ -169,5 +205,11 @@ RECEIPT_SEND_USERNAME = environ.get("RECEIPT_SEND_USERNAME", "").strip()
 if RECEIPT_SEND_USERNAME and not RECEIPT_SEND_USERNAME.startswith("@") and not RECEIPT_SEND_USERNAME.isnumeric():
     RECEIPT_SEND_USERNAME = "@" + RECEIPT_SEND_USERNAME
 
-if not UPI_ID or not UPI_NAME:
-    logger.warning("⚠️ UPI_ID or UPI_NAME is missing. Payment flow might get interrupted.")
+if IS_PREMIUM:
+    _missing_payment = [name for name in PAYMENT_ENV if not (environ.get(name) or "").strip()]
+    if _missing_payment:
+        logger.warning(
+            "⚠️ Premium is ON but self-service purchase is not configured "
+            "(missing: %s). Buy buttons will ask users to contact an admin; "
+            "/add_prm still works.", ", ".join(_missing_payment)
+        )
