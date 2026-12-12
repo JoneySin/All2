@@ -49,9 +49,10 @@ from pyrogram.handlers import MessageHandler, CallbackQueryHandler
 from pyrogram.storage import SQLiteStorage
 from web import web_app
 from web.search_api import start_group_scan, stop_group_scan
+from web.stream_routes import is_message_streaming, STREAM_IDLE_GRACE
 from info import (
     API_ID, API_HASH, BOT_TOKEN, PORT, ADMINS,
-    LOG_CHANNEL, TIME_ZONE, STARTUP_GROUP_SCAN,
+    LOG_CHANNEL, BIN_CHANNEL, TIME_ZONE, STARTUP_GROUP_SCAN,
     PROXY, SESSION_STRING, SESSION_DIR, AUTH_RETRY_ATTEMPTS, AUTH_RETRY_DELAY
 )
 from utils import temp
@@ -69,41 +70,48 @@ from plugins.commands import load_send_all_setting
 # ==========================================================
 # ⏳ SMART AUTO-DELETE BACKGROUND WORKER (RAM Protected)
 # ==========================================================
+async def process_expired_delete_tasks(bot):
+    cursor = await db.get_expired_delete_tasks()
+
+    async for task in cursor:
+        chat_id = task["chat_id"]
+        message_id = task["message_id"]
+
+        # Do not delete a BIN_CHANNEL file while a stream/download is active or paused recently.
+        if chat_id == BIN_CHANNEL and is_message_streaming(message_id):
+            await db.add_to_delete_queue(chat_id, message_id, STREAM_IDLE_GRACE)
+            continue
+
+        try:
+            await bot.delete_messages(chat_id, message_id)
+        except FloodWait as fw:
+            # entry queue me hi rehne do — agle cycle me dobara try hoga
+            logger.warning(f"auto_delete FloodWait {fw.value}s")
+            await asyncio.sleep(fw.value)
+            break
+        except Exception as tg_err:
+            # pehle har error par entry hata di jaati thi => file kabhi delete nahi hoti thi.
+            # ab 24 ghante tak retry; uske baad hi entry chhodi jaati hai.
+            d_at = task.get("delete_at")
+            now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+            too_old = bool(d_at) and getattr(d_at, "tzinfo", None) is None and (now_utc - d_at).total_seconds() > 86400
+            if not too_old:
+                logger.warning(f"auto_delete failed in {chat_id}/{message_id}, will retry: {tg_err}")
+                continue
+            logger.error(f"auto_delete giving up on {chat_id}/{message_id}: {tg_err}")
+
+        await db.remove_from_delete_queue(chat_id, message_id)
+
+
 async def auto_delete_worker(bot):
     """रीस्टार्ट-प्रूफ मोंगोडीबी आधारित ऑटो-डिलीट इंजन - रैम और कैशे लीक प्रूफ पैच के साथ"""
     while True:
         try:
-            cursor = await db.get_expired_delete_tasks()
-            
-            async for task in cursor:
-                chat_id = task["chat_id"]
-                message_id = task["message_id"]
-                
-                try:
-                    await bot.delete_messages(chat_id, message_id)
-                except FloodWait as fw:
-                    # entry queue me hi rehne do — agle cycle me dobara try hoga
-                    logger.warning(f"auto_delete FloodWait {fw.value}s")
-                    await asyncio.sleep(fw.value)
-                    break
-                except Exception as tg_err:
-                    # pehle har error par entry hata di jaati thi => file kabhi delete nahi hoti thi.
-                    # ab 24 ghante tak retry; uske baad hi entry chhodi jaati hai.
-                    d_at = task.get("delete_at")
-                    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
-                    too_old = bool(d_at) and getattr(d_at, "tzinfo", None) is None and (now_utc - d_at).total_seconds() > 86400
-                    if not too_old:
-                        logger.warning(f"auto_delete failed in {chat_id}/{message_id}, will retry: {tg_err}")
-                        continue
-                    logger.error(f"auto_delete giving up on {chat_id}/{message_id}: {tg_err}")
-
-                await db.remove_from_delete_queue(chat_id, message_id)
-            
+            await process_expired_delete_tasks(bot)
             # (gc.collect() हटाया: 0.1 vCPU पर हर बार की पूरी सफ़ाई स्ट्रीमिंग को झटका देती थी)
-                
         except Exception as e:
             logger.error(f"Error in auto_delete_worker loop: {e}")
-            
+
         await asyncio.sleep(15) # आपके नियमानुसार कतार चेकिंग का सुपरफास्ट इंटरवल
 
 # ==========================================================

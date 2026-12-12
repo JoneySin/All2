@@ -688,3 +688,74 @@ class SecurityHardeningTests(unittest.IsolatedAsyncioTestCase):
             await client.close()
 
 
+class AutoDeleteStreamProtectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_active_or_recent_stream_postpones_bin_channel_deletion(self):
+        import bot as bot_mod
+        from web import stream_routes
+
+        stream_routes._ACTIVE_STREAM_MIDS.clear()
+        stream_routes._RECENT_STREAM_MIDS.clear()
+        stream_routes._ACTIVE_STREAM_MIDS[501] = 1
+
+        tasks = [
+            {"chat_id": bot_mod.BIN_CHANNEL, "message_id": 501},
+            {"chat_id": bot_mod.BIN_CHANNEL, "message_id": 502},
+        ]
+
+        class _Cursor:
+            def __aiter__(self):
+                self._it = iter(tasks)
+                return self
+
+            async def __anext__(self):
+                try:
+                    return next(self._it)
+                except StopIteration:
+                    raise StopAsyncIteration
+
+        fake_db = SimpleNamespace(
+            get_expired_delete_tasks=AsyncMock(return_value=_Cursor()),
+            add_to_delete_queue=AsyncMock(),
+            remove_from_delete_queue=AsyncMock(),
+        )
+        fake_bot = SimpleNamespace(delete_messages=AsyncMock())
+
+        try:
+            with patch.object(bot_mod, "db", fake_db):
+                await bot_mod.process_expired_delete_tasks(fake_bot)
+
+            fake_bot.delete_messages.assert_awaited_once_with(bot_mod.BIN_CHANNEL, 502)
+            fake_db.add_to_delete_queue.assert_awaited_once_with(
+                bot_mod.BIN_CHANNEL, 501, stream_routes.STREAM_IDLE_GRACE
+            )
+            fake_db.remove_from_delete_queue.assert_awaited_once_with(bot_mod.BIN_CHANNEL, 502)
+        finally:
+            stream_routes._ACTIVE_STREAM_MIDS.clear()
+            stream_routes._RECENT_STREAM_MIDS.clear()
+
+    async def test_stream_cb_extends_pm_message_delete_timer(self):
+        from pyrogram import enums
+        from plugins import commands
+
+        pm_client = SimpleNamespace(send_cached_media=AsyncMock(return_value=SimpleNamespace(id=777)))
+        pm_msg = SimpleNamespace(
+            id=88,
+            chat=SimpleNamespace(id=5, type=enums.ChatType.PRIVATE),
+            edit_reply_markup=AsyncMock(),
+        )
+        pm_query = SimpleNamespace(data="stream#f1", from_user=SimpleNamespace(id=5), message=pm_msg, answer=AsyncMock())
+        fake_db = SimpleNamespace(add_to_delete_queue=AsyncMock())
+
+        with patch.object(commands, "get_file_details", AsyncMock(return_value={"_id": "f1", "file_name": "Film.mkv", "file_ref": "ref-1"})), \
+             patch.object(commands, "db", fake_db), \
+             patch.object(commands, "PM_FILE_DELETE_TIME", 1800), \
+             patch.object(commands, "STREAM_TTL", 21600), \
+             patch.dict(commands.temp.PM_FILES, {88: {"file_msg": 88, "note_msg": 89}}, clear=False):
+            await commands.stream_cb(pm_client, pm_query)
+
+        calls = [c.args for c in fake_db.add_to_delete_queue.await_args_list]
+        self.assertIn((commands.BIN_CHANNEL, 777, 21600), calls)
+        self.assertIn((5, 88, 3600), calls)
+        self.assertIn((5, 89, 3600), calls)
+
+

@@ -1,4 +1,4 @@
-import math, os, secrets, mimetypes, logging, gc, ctypes, asyncio
+import math, os, secrets, mimetypes, logging, gc, ctypes, asyncio, time
 from urllib.parse import quote
 from aiohttp import web
 from utils import temp
@@ -124,6 +124,7 @@ async def watch_handler(request):
         e, s = request.query.get("e"), request.query.get("s")
         if not verify(mid, e, s):
             return web.Response(status=403, text="Link expired or invalid", content_type='text/plain')
+        _touch_stream(mid)
         return web.Response(
             text=await media_watch(mid, f"e={int(e)}&s={s}"),
             content_type='text/html'
@@ -177,7 +178,32 @@ MAX_CONNS = max(1, int(os.environ.get("STREAM_MAX_CONNS", "30")))
 MAX_CONNS_PER_IP = max(1, int(os.environ.get("STREAM_MAX_CONNS_PER_IP", "8")))
 _ACTIVE_STREAMS = 0
 _ACTIVE_BY_IP = {}
+_ACTIVE_STREAM_MIDS = {}
+_RECENT_STREAM_MIDS = {}
+STREAM_IDLE_GRACE = 600  # keep BIN_CHANNEL copy for 10 min after last stream/download activity
 _client_ip = get_client_ip
+
+
+def _touch_stream(message_id: int):
+    now = time.monotonic()
+    _RECENT_STREAM_MIDS[int(message_id)] = now
+    if len(_RECENT_STREAM_MIDS) > 1000:
+        cutoff = now - STREAM_IDLE_GRACE
+        stale = [k for k, ts in _RECENT_STREAM_MIDS.items() if ts < cutoff]
+        for k in stale:
+            _RECENT_STREAM_MIDS.pop(k, None)
+
+
+def is_message_streaming(message_id: int) -> bool:
+    mid = int(message_id)
+    if _ACTIVE_STREAM_MIDS.get(mid, 0) > 0:
+        return True
+    ts = _RECENT_STREAM_MIDS.get(mid)
+    if ts is not None:
+        if (time.monotonic() - ts) < STREAM_IDLE_GRACE:
+            return True
+        _RECENT_STREAM_MIDS.pop(mid, None)
+    return False
 
 
 
@@ -291,6 +317,7 @@ async def media_download(request, message_id: int):
 
     # HEAD: sirf headers, Telegram se data mangwane ki zaroorat nahi
     if request.method == "HEAD":
+        _touch_stream(message_id)
         await resp.prepare(request)
         await resp.write_eof()
         return resp
@@ -301,8 +328,11 @@ async def media_download(request, message_id: int):
                             headers={"Retry-After": "5"})
 
     # ── 2) STREAMING (backpressure ke saath; prefetch custom_dl.yield_file me hota hai) ──
+    mid_int = int(message_id)
     _ACTIVE_STREAMS += 1
     _ACTIVE_BY_IP[client_ip] = _ACTIVE_BY_IP.get(client_ip, 0) + 1
+    _ACTIVE_STREAM_MIDS[mid_int] = _ACTIVE_STREAM_MIDS.get(mid_int, 0) + 1
+    _touch_stream(mid_int)
     agen = None
     sent_bytes = 0
     try:
@@ -323,6 +353,12 @@ async def media_download(request, message_id: int):
         raise           # connection todo, taaki player ko adhoora data 'poora' na lage
     finally:
         _ACTIVE_STREAMS -= 1
+        rem_mid = _ACTIVE_STREAM_MIDS.get(mid_int, 1) - 1
+        if rem_mid > 0:
+            _ACTIVE_STREAM_MIDS[mid_int] = rem_mid
+        else:
+            _ACTIVE_STREAM_MIDS.pop(mid_int, None)
+        _touch_stream(mid_int)
         rem_ip = _ACTIVE_BY_IP.get(client_ip, 1) - 1
         if rem_ip > 0:
             _ACTIVE_BY_IP[client_ip] = rem_ip

@@ -657,10 +657,25 @@ async def stream_cb(client, query):
             [ui_button("❌ Close Panel", callback_data=f"close_{query.from_user.id}")]
         ]
         # Watch/Download replaces the file card: Send All must disappear here.
-        await asyncio.gather(
+        tasks = [
             query.message.edit_reply_markup(ui_keyboard(btn)),
             db.add_to_delete_queue(BIN_CHANNEL, msg.id, STREAM_TTL),   # link expiry == file delete time
-        )
+        ]
+        q_msg = getattr(query, "message", None)
+        q_chat = getattr(q_msg, "chat", None)
+        q_mid = getattr(q_msg, "id", None)
+        if (
+            PM_FILE_DELETE_TIME > 0
+            and q_mid is not None
+            and q_chat is not None
+            and getattr(q_chat, "type", None) == enums.ChatType.PRIVATE
+        ):
+            extended_pm_ttl = max(PM_FILE_DELETE_TIME, min(STREAM_TTL, 3600))
+            tasks.append(db.add_to_delete_queue(q_chat.id, q_mid, extended_pm_ttl))
+            pm_pair = temp.PM_FILES.get(q_mid)
+            if pm_pair and pm_pair.get("note_msg"):
+                tasks.append(db.add_to_delete_queue(q_chat.id, pm_pair["note_msg"], extended_pm_ttl))
+        await asyncio.gather(*tasks)
     except Exception as e:
         if not answered:
             await query.answer(f"Error: {e}", show_alert=True)

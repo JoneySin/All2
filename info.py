@@ -149,7 +149,7 @@ MAX_WEB_RESULTS = int(environ.get("MAX_WEB_RESULTS", 21))
 # ─────────────────────────────────────────────
 # ⏳ TIMERS ENGINE (सेंट्रलाइज्ड कस्टमाइजेबल टाइमर्स)
 # ─────────────────────────────────────────────
-PM_FILE_DELETE_TIME = int(environ.get("PM_FILE_DELETE_TIME", 600)) 
+PM_FILE_DELETE_TIME = int(environ.get("PM_FILE_DELETE_TIME", 1800)) 
 PREMIUM_REMINDER_BUSY_GAP = int(environ.get("PREMIUM_REMINDER_BUSY_GAP", 60)) 
 
 # ─────────────────────────────────────────────
